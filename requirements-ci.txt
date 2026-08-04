@@ -1,0 +1,9 @@
+# Direct dependencies are pinned for reproducible CI packaging.
+numpy==2.5.1
+PySide6-Essentials==6.11.1
+pyqtgraph==0.14.0
+pillow==12.3.0
+pyinstaller==6.21.0
+pytest==9.1.1
+pytest-cov==7.1.0
+-e .

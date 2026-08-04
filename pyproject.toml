@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luma-matrix-studio"
+version = "0.1.0"
+description = "Cross-platform CSV luminance matrix viewer and linecut FFT analyzer"
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+  "numpy>=2.0,<3",
+  "PySide6-Essentials>=6.8,<7",
+  "pyqtgraph>=0.13.7,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pillow>=11,<13",
+  "pyinstaller>=6.12,<7",
+  "pytest>=8,<10",
+  "pytest-cov>=6,<8",
+]
+
+[project.gui-scripts]
+luma-matrix-studio = "luma_matrix_studio.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
