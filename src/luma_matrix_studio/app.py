@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGraphicsRectItem,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -35,12 +37,22 @@ from PySide6.QtWidgets import (
 )
 
 from luma_matrix_studio.analysis import (
+    MAX_2D_ROI_CELLS,
+    MAX_LOCAL_TILES,
+    MIN_2D_SIDE,
     MAX_FFT_SAMPLES,
     MIN_FFT_SAMPLES,
     AnalysisError,
+    Autocorrelation2DResult,
     FFTResult,
+    FFT2DResult,
+    LocalTextureResult,
+    analyze_autocorrelation2d,
     analyze_fft,
+    analyze_fft2d,
+    analyze_local_texture,
     extract_linecut,
+    extract_roi,
 )
 from luma_matrix_studio.csv_io import MatrixLoadError, display_levels, load_csv_matrix
 from luma_matrix_studio.self_test import run_self_test
@@ -78,7 +90,13 @@ class FunctionTask(QRunnable):
             if self._cancel_event.is_set():
                 return
             value = self.function(self._cancel_event.is_set)
-        except (MatrixLoadError, AnalysisError, MemoryError) as exc:
+        except MemoryError:
+            if not self._cancel_event.is_set():
+                self.signals.error.emit(
+                    self.generation,
+                    "可用内存不足，分析已安全停止；请缩小 ROI 或增大局部纹理步长。",
+                )
+        except (MatrixLoadError, AnalysisError) as exc:
             if not self._cancel_event.is_set():
                 self.signals.error.emit(self.generation, str(exc))
         except Exception as exc:  # final worker boundary
@@ -118,12 +136,11 @@ class BoundedPixelAxis(pg.AxisItem):
         self.maximum: float | None = None
 
     def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
-        labels = super().tickStrings(values, scale, spacing)
         if self.maximum is None:
-            return labels
+            return super().tickStrings(values, scale, spacing)
         return [
-            label if 0.0 <= value <= self.maximum else ""
-            for value, label in zip(values, labels, strict=True)
+            str(int(np.floor(value)) + 1) if 0.0 <= value < self.maximum else ""
+            for value in values
         ]
 
 
@@ -133,7 +150,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(create_app_icon())
         self.resize(1380, 860)
-        self.setMinimumSize(900, 500)
+        self.setMinimumSize(1100, 650)
         self.setAcceptDrops(True)
 
         self._matrix: np.ndarray | None = None
@@ -142,9 +159,15 @@ class MainWindow(QMainWindow):
         self._analysis_generation = 0
         self._active_tasks: set[FunctionTask] = set()
         self._peak_items: list[Any] = []
+        self._analysis_controls: list[QWidget] = []
+        self._roi_syncing = False
+        self._last_local_result: LocalTextureResult | None = None
+        self._result_mode: str | None = None
+        self._result_roi: tuple[int, int, int, int] | None = None
         self._has_current_result = False
         self._result_before_load = False
         self._closing = False
+        self._busy = False
         self._build_ui()
         self._build_shortcuts()
         self._set_empty_state()
@@ -186,6 +209,8 @@ class MainWindow(QMainWindow):
 
         self.header_status = QLabel("等待数据")
         self.header_status.setObjectName("StatusWarn")
+        self.header_status.setContentsMargins(0, 0, 4, 0)
+        self.header_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.header_status)
         return header
 
@@ -209,7 +234,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self.open_button, 1)
         row.addWidget(self.demo_button, 1)
         layout.addLayout(row)
-
         self.file_label = QLabel("尚未选择文件\n也可将 CSV 拖入窗口")
         self.file_label.setObjectName("Meta")
         self.file_label.setWordWrap(True)
@@ -220,14 +244,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.matrix_info)
         layout.addWidget(self._divider())
 
+        mode_title = QLabel("分析模式")
+        mode_title.setObjectName("SectionTitle")
+        layout.addWidget(mode_title)
+        self.analysis_mode_combo = QComboBox()
+        self.analysis_mode_combo.addItem("Linecut · 一维 FFT", "linecut")
+        self.analysis_mode_combo.addItem("2D FFT · 频率与方向", "fft2d")
+        self.analysis_mode_combo.addItem("2D 自相关 · 重复位移", "autocorrelation")
+        self.analysis_mode_combo.addItem("Local texture · 局部分布", "local_texture")
+        self.analysis_mode_combo.currentIndexChanged.connect(self._mode_changed)
+        layout.addWidget(self.analysis_mode_combo)
+        layout.addWidget(self._divider())
+
+        self.control_stack = QStackedWidget()
+        linecut_page = QWidget()
+        linecut_layout = QVBoxLayout(linecut_page)
+        linecut_layout.setContentsMargins(0, 0, 0, 0)
+        linecut_layout.setSpacing(10)
         linecut_title = QLabel("Linecut 范围")
         linecut_title.setObjectName("SectionTitle")
-        layout.addWidget(linecut_title)
+        linecut_layout.addWidget(linecut_title)
         hint = QLabel("界面编号从 1 开始，起止像素均包含。")
         hint.setObjectName("Caption")
         hint.setWordWrap(True)
-        layout.addWidget(hint)
-
+        linecut_layout.addWidget(hint)
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
         form.setHorizontalSpacing(10)
@@ -237,43 +277,102 @@ class MainWindow(QMainWindow):
         self.orientation_combo.addItem("横向 · 取一行", "horizontal")
         self.orientation_combo.currentIndexChanged.connect(self._orientation_changed)
         form.addRow("方向", self.orientation_combo)
-
         self.index_label = QLabel("列号")
         self.index_spin = QSpinBox()
         self.index_spin.setRange(1, 1)
         self.index_spin.valueChanged.connect(self._selection_changed)
         form.addRow(self.index_label, self.index_spin)
-
         self.start_label = QLabel("起点 · 从上")
         self.start_spin = QSpinBox()
         self.start_spin.setRange(1, 1)
         self.start_spin.valueChanged.connect(self._selection_changed)
         form.addRow(self.start_label, self.start_spin)
-
         self.end_label = QLabel("终点 · 从上")
         self.end_spin = QSpinBox()
         self.end_spin.setRange(1, 1)
         self.end_spin.valueChanged.connect(self._selection_changed)
         form.addRow(self.end_label, self.end_spin)
-        layout.addLayout(form)
-
+        linecut_layout.addLayout(form)
         self.range_status = QLabel("载入矩阵后可设置范围。")
         self.range_status.setObjectName("Caption")
         self.range_status.setWordWrap(True)
-        layout.addWidget(self.range_status)
+        linecut_layout.addWidget(self.range_status)
+        self.control_stack.addWidget(linecut_page)
+
+        roi_page = QWidget()
+        roi_layout = QVBoxLayout(roi_page)
+        roi_layout.setContentsMargins(0, 0, 0, 0)
+        roi_layout.setSpacing(10)
+        roi_title_row = QHBoxLayout()
+        roi_title = QLabel("矩形 ROI")
+        roi_title.setObjectName("SectionTitle")
+        self.full_roi_button = QPushButton("全图")
+        self.full_roi_button.clicked.connect(self._set_full_roi)
+        roi_title_row.addWidget(roi_title)
+        roi_title_row.addStretch(1)
+        roi_title_row.addWidget(self.full_roi_button)
+        roi_layout.addLayout(roi_title_row)
+        roi_hint = QLabel("列/行均为 1-based、两端包含；也可拖动图中的琥珀色框。")
+        roi_hint.setObjectName("Caption")
+        roi_hint.setWordWrap(True)
+        roi_layout.addWidget(roi_hint)
+        roi_form = QFormLayout()
+        roi_form.setContentsMargins(0, 0, 0, 0)
+        roi_form.setHorizontalSpacing(10)
+        roi_form.setVerticalSpacing(8)
+        self.roi_left_spin = QSpinBox()
+        self.roi_right_spin = QSpinBox()
+        self.roi_top_spin = QSpinBox()
+        self.roi_bottom_spin = QSpinBox()
+        for spin in (self.roi_left_spin, self.roi_right_spin, self.roi_top_spin, self.roi_bottom_spin):
+            spin.setRange(1, 1)
+            spin.valueChanged.connect(self._roi_spin_changed)
+        roi_form.addRow("左列", self.roi_left_spin)
+        roi_form.addRow("右列", self.roi_right_spin)
+        roi_form.addRow("上行", self.roi_top_spin)
+        roi_form.addRow("下行", self.roi_bottom_spin)
+        roi_layout.addLayout(roi_form)
+        self.local_options = QWidget()
+        local_form = QFormLayout(self.local_options)
+        local_form.setContentsMargins(0, 0, 0, 0)
+        local_form.setHorizontalSpacing(10)
+        local_form.setVerticalSpacing(8)
+        self.local_window_combo = QComboBox()
+        for size in (32, 64, 128, 256):
+            self.local_window_combo.addItem(f"{size} × {size}", size)
+        self.local_window_combo.setCurrentIndex(2)
+        self.local_window_combo.currentIndexChanged.connect(self._selection_changed)
+        self.local_step_spin = QSpinBox()
+        self.local_step_spin.setRange(1, 4096)
+        self.local_step_spin.setValue(64)
+        self.local_step_spin.valueChanged.connect(self._selection_changed)
+        local_form.addRow("窗口", self.local_window_combo)
+        local_form.addRow("步长", self.local_step_spin)
+        roi_layout.addWidget(self.local_options)
+        self.roi_status = QLabel("载入矩阵后可设置 ROI。")
+        self.roi_status.setObjectName("Caption")
+        self.roi_status.setWordWrap(True)
+        roi_layout.addWidget(self.roi_status)
+        self.control_stack.addWidget(roi_page)
+        layout.addWidget(self.control_stack)
+
         self.analyze_button = QPushButton("分析 FFT")
         self.analyze_button.setObjectName("PrimaryButton")
         self.analyze_button.clicked.connect(self.start_analysis)
         layout.addWidget(self.analyze_button)
+        self.cancel_button = QPushButton("取消当前任务")
+        self.cancel_button.clicked.connect(self.cancel_analysis)
+        self.cancel_button.hide()
+        layout.addWidget(self.cancel_button)
         self.export_button = QPushButton("导出分析图 PNG…")
         self.export_button.clicked.connect(self.export_analysis_png)
         layout.addWidget(self.export_button)
 
         layout.addStretch(1)
-        footer = QLabel("FFT：线性去趋势 · Hann 窗 · 4× 零填充\n频率：cycles/pixel · 周期：pixels/cycle")
-        footer.setObjectName("Caption")
-        footer.setWordWrap(True)
-        layout.addWidget(footer)
+        self.method_footer = QLabel("FFT：线性去趋势 · Hann 窗 · 4× 零填充\n频率：cycles/pixel · 周期：pixels/cycle")
+        self.method_footer.setObjectName("Caption")
+        self.method_footer.setWordWrap(True)
+        layout.addWidget(self.method_footer)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress.setRange(0, 0)
@@ -286,6 +385,20 @@ class MainWindow(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setFixedWidth(300)
         scroll.setWidget(rail)
+        self._analysis_controls = [
+            self.analysis_mode_combo,
+            self.orientation_combo,
+            self.index_spin,
+            self.start_spin,
+            self.end_spin,
+            self.full_roi_button,
+            self.roi_left_spin,
+            self.roi_right_spin,
+            self.roi_top_spin,
+            self.roi_bottom_spin,
+            self.local_window_combo,
+            self.local_step_spin,
+        ]
         return scroll
 
     @staticmethod
@@ -323,7 +436,7 @@ class MainWindow(QMainWindow):
             axis.enableAutoSIPrefix(False)
 
     def _build_image_panel(self) -> QWidget:
-        panel = PlotPanel("灰阶复原", "第一行在顶部，第一列在左侧；青色线段为当前 linecut。")
+        panel = PlotPanel("灰阶复原", "第一行在顶部，第一列在左侧；青色线为 linecut，琥珀色框为二维 ROI。")
         self.image_x_axis = BoundedPixelAxis("bottom")
         self.image_y_axis = BoundedPixelAxis("left")
         self.image_plot = pg.PlotWidget(
@@ -351,6 +464,29 @@ class MainWindow(QMainWindow):
             symbolPen=pg.mkPen(COLORS["canvas"], width=1),
         )
         self.image_plot.addItem(self.selection_line)
+        self.roi_item = pg.RectROI(
+            [0.0, 0.0],
+            [1.0, 1.0],
+            pen=pg.mkPen(COLORS["warning"], width=2.0),
+            movable=True,
+            rotatable=False,
+            resizable=True,
+            sideScalers=True,
+            translateSnap=True,
+            scaleSnap=True,
+            snapSize=1.0,
+        )
+        self.roi_item.setZValue(20)
+        self.roi_item.sigRegionChanged.connect(self._roi_dragging)
+        self.roi_item.sigRegionChangeFinished.connect(self._roi_drag_finished)
+        self.roi_item.hide()
+        self.roi_fill_item = QGraphicsRectItem(QRectF(0.0, 0.0, 1.0, 1.0))
+        self.roi_fill_item.setPen(pg.mkPen(None))
+        self.roi_fill_item.setBrush(pg.mkBrush(226, 184, 107, 30))
+        self.roi_fill_item.setZValue(19)
+        self.roi_fill_item.hide()
+        self.image_plot.addItem(self.roi_fill_item)
+        self.image_plot.addItem(self.roi_item)
         panel.content_layout.addWidget(self.image_plot, 1)
         return panel
 
@@ -359,8 +495,13 @@ class MainWindow(QMainWindow):
         panel.setObjectName("AnalysisColumn")
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.setSpacing(8)
+        panel_layout.setSpacing(0)
+        self.result_stack = QStackedWidget()
 
+        linecut_results = QWidget()
+        linecut_layout = QVBoxLayout(linecut_results)
+        linecut_layout.setContentsMargins(0, 0, 0, 0)
+        linecut_layout.setSpacing(8)
         signal_panel = PlotPanel("Linecut", "原始 CSV 亮度值；显示归一化不会改变这里的数据。")
         self.signal_plot = pg.PlotWidget()
         self._configure_plot(self.signal_plot)
@@ -396,9 +537,55 @@ class MainWindow(QMainWindow):
         peak_panel.content_layout.addWidget(self.peak_table)
         peak_panel.setMinimumHeight(130)
 
-        panel_layout.addWidget(signal_panel, 3)
-        panel_layout.addWidget(spectrum_panel, 4)
-        panel_layout.addWidget(peak_panel, 3)
+        linecut_layout.addWidget(signal_panel, 3)
+        linecut_layout.addWidget(spectrum_panel, 4)
+        linecut_layout.addWidget(peak_panel, 3)
+        self.result_stack.addWidget(linecut_results)
+
+        two_d_results = QWidget()
+        two_d_layout = QVBoxLayout(two_d_results)
+        two_d_layout.setContentsMargins(0, 0, 0, 0)
+        two_d_layout.setSpacing(8)
+        map_panel = PlotPanel("二维结果", "坐标约定：列向右为 +x，行向下为 +y；方向角从图像右方顺时针。")
+        map_header = QHBoxLayout()
+        self.two_d_summary = QLabel("等待分析")
+        self.two_d_summary.setObjectName("StatusWarn")
+        self.two_d_summary.setWordWrap(True)
+        self.local_layer_combo = QComboBox()
+        self.local_layer_combo.addItem("主周期", "period")
+        self.local_layer_combo.addItem("条纹方向", "angle")
+        self.local_layer_combo.addItem("置信度", "confidence")
+        self.local_layer_combo.currentIndexChanged.connect(self._render_local_layer)
+        self.local_layer_combo.hide()
+        map_header.addWidget(self.two_d_summary, 1)
+        map_header.addWidget(self.local_layer_combo)
+        map_panel.content_layout.addLayout(map_header)
+        self.two_d_plot = pg.PlotWidget()
+        self._configure_plot(self.two_d_plot)
+        self.two_d_plot.showGrid(x=False, y=False)
+        self.two_d_plot.getViewBox().setAspectLocked(True)
+        self.two_d_plot.getViewBox().invertY(True)
+        self.two_d_image = pg.ImageItem(axisOrder="row-major")
+        self.two_d_plot.addItem(self.two_d_image)
+        map_panel.content_layout.addWidget(self.two_d_plot, 1)
+        self.two_d_range_label = QLabel("—")
+        self.two_d_range_label.setObjectName("Caption")
+        map_panel.content_layout.addWidget(self.two_d_range_label)
+
+        result_panel = PlotPanel("主要特征")
+        self.two_d_table = QTableWidget(0, 6)
+        self.two_d_table.verticalHeader().hide()
+        self.two_d_table.setAlternatingRowColors(True)
+        self.two_d_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.two_d_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.two_d_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.two_d_table.setMinimumHeight(120)
+        self.two_d_table.setMaximumHeight(220)
+        result_panel.content_layout.addWidget(self.two_d_table)
+        two_d_layout.addWidget(map_panel, 7)
+        two_d_layout.addWidget(result_panel, 3)
+        self.result_stack.addWidget(two_d_results)
+        panel_layout.addWidget(self.result_stack)
         return panel
 
     def _build_shortcuts(self) -> None:
@@ -413,21 +600,29 @@ class MainWindow(QMainWindow):
         self.addAction(analyze_action)
 
     def _set_empty_state(self) -> None:
-        for widget in (self.orientation_combo, self.index_spin, self.start_spin, self.end_spin):
+        for widget in self._analysis_controls:
             widget.setEnabled(False)
         self.analyze_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.signal_plot.clear()
         self.spectrum_plot.clear()
         self.selection_line.setData([], [])
+        self.roi_item.hide()
+        self.roi_item.setEnabled(False)
+        self.roi_fill_item.hide()
 
     def _set_busy(self, busy: bool, status: str = "") -> None:
+        self._busy = busy
         self.progress.setVisible(busy)
+        self.cancel_button.setVisible(busy)
+        self.cancel_button.setEnabled(busy)
         self.open_button.setEnabled(not busy)
         self.demo_button.setEnabled(not busy)
         controls_enabled = not busy and self._matrix is not None
-        for widget in (self.orientation_combo, self.index_spin, self.start_spin, self.end_spin):
+        for widget in self._analysis_controls:
             widget.setEnabled(controls_enabled)
+        roi_enabled = controls_enabled and self.analysis_mode_combo.currentData() != "linecut"
+        self.roi_item.setEnabled(roi_enabled)
         if status:
             self.header_status.setText(status)
             self.header_status.setObjectName("StatusWarn")
@@ -437,7 +632,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def open_file(self) -> None:
-        if self.progress.isVisible():
+        if self._busy:
             return
         selected, _ = QFileDialog.getOpenFileName(
             self,
@@ -527,17 +722,140 @@ class MainWindow(QMainWindow):
             padding=0.02,
         )
 
-        for widget in (self.orientation_combo, self.index_spin, self.start_spin, self.end_spin):
+        for widget in self._analysis_controls:
             widget.setEnabled(True)
         self._orientation_changed(reset=True)
         self.index_spin.setValue(max(1, columns // 2))
+        self._roi_syncing = True
+        for spin in (self.roi_left_spin, self.roi_right_spin):
+            spin.setMaximum(columns)
+        for spin in (self.roi_top_spin, self.roi_bottom_spin):
+            spin.setMaximum(rows)
+        self.roi_left_spin.setValue(1)
+        self.roi_right_spin.setValue(columns)
+        self.roi_top_spin.setValue(1)
+        self.roi_bottom_spin.setValue(rows)
+        self.roi_item.maxBounds = QRectF(0.0, 0.0, float(columns), float(rows))
+        self.roi_item.setPos((0.0, 0.0), update=False)
+        self.roi_item.setSize((float(columns), float(rows)), update=False)
+        self.roi_fill_item.setRect(QRectF(0.0, 0.0, float(columns), float(rows)))
+        self._roi_syncing = False
+        self._mode_changed()
         self._set_busy(False)
         self.header_status.setText("矩阵已载入")
         self.header_status.setObjectName("StatusGood")
         self.header_status.style().unpolish(self.header_status)
         self.header_status.style().polish(self.header_status)
         self.export_button.setEnabled(False)
-        self.start_analysis()
+        if self.analysis_mode_combo.currentData() == "linecut":
+            self.start_analysis()
+
+    def _mode_changed(self, _index: int = 0) -> None:
+        mode = self.analysis_mode_combo.currentData()
+        is_linecut = mode == "linecut"
+        self.control_stack.setCurrentIndex(0 if is_linecut else 1)
+        self.result_stack.setCurrentIndex(0 if is_linecut else 1)
+        self.selection_line.setVisible(is_linecut and self._matrix is not None)
+        self.roi_item.setVisible(not is_linecut and self._matrix is not None)
+        self.roi_item.setEnabled(not is_linecut and self._matrix is not None and not self._busy)
+        self.roi_fill_item.setVisible(not is_linecut and self._matrix is not None)
+        self.local_options.setVisible(mode == "local_texture")
+        self.local_layer_combo.setVisible(mode == "local_texture" and self._last_local_result is not None)
+        labels = {
+            "linecut": "分析一维 FFT",
+            "fft2d": "分析 2D FFT",
+            "autocorrelation": "分析二维自相关",
+            "local_texture": "分析局部纹理",
+        }
+        self.analyze_button.setText(labels.get(mode, "开始分析"))
+        footers = {
+            "linecut": "FFT：线性去趋势 · Hann 窗 · 4× 零填充\n频率：cycles/pixel · 周期：pixels/cycle",
+            "fft2d": "2D FFT：平面去趋势 · 2D Hann 窗\nfx=列方向，fy=行方向 · 角度从右方顺时针",
+            "autocorrelation": "归一化循环自相关 · (Δ列, Δ行)\n行正方向向下；适合检查重复位移",
+            "local_texture": "重叠窗口 2D FFT · 无可靠峰区域透明\n输出主周期、条纹方向与置信度",
+        }
+        self.method_footer.setText(footers.get(mode, ""))
+        self._invalidate_result("分析模式已变化，请重新分析。")
+        self._update_selection_overlay()
+        self._validate_selection()
+
+    def _invalidate_result(self, message: str) -> None:
+        if self._has_current_result:
+            self._has_current_result = False
+            self.export_button.setEnabled(False)
+        mode = self.analysis_mode_combo.currentData()
+        target = self.periodicity_label if mode == "linecut" else self.two_d_summary
+        target.setText(message)
+        target.setObjectName("StatusWarn")
+        target.style().unpolish(target)
+        target.style().polish(target)
+
+    @Slot()
+    def _set_full_roi(self) -> None:
+        if self._matrix is None:
+            return
+        rows, columns = self._matrix.shape
+        self._roi_syncing = True
+        self.roi_left_spin.setValue(1)
+        self.roi_right_spin.setValue(columns)
+        self.roi_top_spin.setValue(1)
+        self.roi_bottom_spin.setValue(rows)
+        self.roi_item.setPos((0.0, 0.0), update=False)
+        self.roi_item.setSize((float(columns), float(rows)), update=True)
+        self.roi_fill_item.setRect(QRectF(0.0, 0.0, float(columns), float(rows)))
+        self._roi_syncing = False
+        self._selection_changed()
+
+    def _roi_spin_changed(self, _value: int = 0) -> None:
+        if self._roi_syncing or self._matrix is None:
+            return
+        left, right = self.roi_left_spin.value(), self.roi_right_spin.value()
+        top, bottom = self.roi_top_spin.value(), self.roi_bottom_spin.value()
+        if left <= right and top <= bottom:
+            self._roi_syncing = True
+            self.roi_item.setPos((float(left - 1), float(top - 1)), update=False)
+            self.roi_item.setSize((float(right - left + 1), float(bottom - top + 1)), update=True)
+            self.roi_fill_item.setRect(
+                QRectF(float(left - 1), float(top - 1), float(right - left + 1), float(bottom - top + 1))
+            )
+            self._roi_syncing = False
+        self._selection_changed()
+
+    def _roi_dragging(self) -> None:
+        if self._busy or self._roi_syncing or self._matrix is None:
+            return
+        pos, size = self.roi_item.pos(), self.roi_item.size()
+        self.roi_fill_item.setRect(QRectF(pos.x(), pos.y(), size.x(), size.y()))
+        width, height = max(1, round(size.x())), max(1, round(size.y()))
+        self.roi_status.setText(
+            f"拖动中 · 左上约 ({round(pos.x()) + 1}, {round(pos.y()) + 1}) · {width} × {height}"
+        )
+
+    def _roi_drag_finished(self) -> None:
+        if self._busy or self._roi_syncing or self._matrix is None:
+            return
+        rows, columns = self._matrix.shape
+        pos, size = self.roi_item.pos(), self.roi_item.size()
+        left = int(np.clip(round(pos.x()) + 1, 1, columns))
+        top = int(np.clip(round(pos.y()) + 1, 1, rows))
+        width = max(1, round(size.x()))
+        height = max(1, round(size.y()))
+        right = min(columns, left + width - 1)
+        bottom = min(rows, top + height - 1)
+        left = max(1, right - width + 1)
+        top = max(1, bottom - height + 1)
+        self._roi_syncing = True
+        self.roi_left_spin.setValue(left)
+        self.roi_right_spin.setValue(right)
+        self.roi_top_spin.setValue(top)
+        self.roi_bottom_spin.setValue(bottom)
+        self.roi_item.setPos((float(left - 1), float(top - 1)), update=False)
+        self.roi_item.setSize((float(right - left + 1), float(bottom - top + 1)), update=True)
+        self.roi_fill_item.setRect(
+            QRectF(float(left - 1), float(top - 1), float(right - left + 1), float(bottom - top + 1))
+        )
+        self._roi_syncing = False
+        self._selection_changed()
 
     def _orientation_changed(self, _index: int = 0, reset: bool = False) -> None:
         orientation = self.orientation_combo.currentData()
@@ -563,19 +881,65 @@ class MainWindow(QMainWindow):
 
     def _selection_changed(self, _value: int = 0) -> None:
         self._update_selection_overlay()
-        if self._matrix is not None and self._has_current_result:
-            self._has_current_result = False
-            self.export_button.setEnabled(False)
-            self.periodicity_label.setText("参数已变化，请重新分析 FFT")
-            self.periodicity_label.setObjectName("StatusWarn")
-            self.periodicity_label.style().unpolish(self.periodicity_label)
-            self.periodicity_label.style().polish(self.periodicity_label)
+        if self._matrix is not None:
+            self._invalidate_result("参数已变化，请重新分析。")
         self._validate_selection()
 
     def _validate_selection(self) -> bool:
-        if self._matrix is None or self.progress.isVisible():
+        if self._matrix is None or self._busy:
             self.analyze_button.setEnabled(False)
             return False
+        mode = self.analysis_mode_combo.currentData()
+        if mode != "linecut":
+            left, right = self.roi_left_spin.value(), self.roi_right_spin.value()
+            top, bottom = self.roi_top_spin.value(), self.roi_bottom_spin.value()
+            if left > right or top > bottom:
+                self.roi_status.setText("ROI 的左边界不能大于右边界，上边界不能大于下边界。")
+                self.roi_status.setStyleSheet(f"color: {COLORS['danger']};")
+                self.analyze_button.setEnabled(False)
+                return False
+            width, height = right - left + 1, bottom - top + 1
+            cells = width * height
+            if width < MIN_2D_SIDE or height < MIN_2D_SIDE:
+                self.roi_status.setText(f"当前 {width} × {height}；宽和高都至少需要 {MIN_2D_SIDE}。")
+                self.roi_status.setStyleSheet(f"color: {COLORS['warning']};")
+                self.analyze_button.setEnabled(False)
+                return False
+            if cells > MAX_2D_ROI_CELLS:
+                estimate_mib = cells * 32 / (1024**2)
+                self.roi_status.setText(
+                    f"当前 {cells:,} 像素，超过 {MAX_2D_ROI_CELLS:,} 上限（估算峰值约 {estimate_mib:.0f} MiB）。"
+                )
+                self.roi_status.setStyleSheet(f"color: {COLORS['warning']};")
+                self.analyze_button.setEnabled(False)
+                return False
+            if mode == "local_texture":
+                window = int(self.local_window_combo.currentData())
+                step = self.local_step_spin.value()
+                if window > min(width, height):
+                    self.roi_status.setText(f"局部窗口 {window} 不能大于 ROI 的宽或高。")
+                    self.roi_status.setStyleSheet(f"color: {COLORS['warning']};")
+                    self.analyze_button.setEnabled(False)
+                    return False
+                x_tiles = int(np.ceil(max(0, width - window) / step)) + 1
+                y_tiles = int(np.ceil(max(0, height - window) / step)) + 1
+                if x_tiles * y_tiles > MAX_LOCAL_TILES:
+                    self.roi_status.setText(
+                        f"将生成 {x_tiles * y_tiles:,} 个局部窗口，超过 {MAX_LOCAL_TILES:,} 上限；请增大步长。"
+                    )
+                    self.roi_status.setStyleSheet(f"color: {COLORS['warning']};")
+                    self.analyze_button.setEnabled(False)
+                    return False
+            rows, columns = self._matrix.shape
+            border_note = (
+                " · 当前包含图像边缘，请按需内缩"
+                if left == 1 or top == 1 or right == columns or bottom == rows
+                else ""
+            )
+            self.roi_status.setText(f"{width:,} × {height:,} = {cells:,} 像素{border_note}")
+            self.roi_status.setStyleSheet(f"color: {COLORS['muted']};")
+            self.analyze_button.setEnabled(True)
+            return True
         start, end = self.start_spin.value(), self.end_spin.value()
         if start > end:
             self.range_status.setText("起始像素不能大于终止像素。")
@@ -606,6 +970,8 @@ class MainWindow(QMainWindow):
     def _update_selection_overlay(self) -> None:
         if self._matrix is None:
             return
+        if self.analysis_mode_combo.currentData() != "linecut":
+            return
         orientation = self.orientation_combo.currentData()
         index = self.index_spin.value() - 0.5
         start = self.start_spin.value() - 0.5
@@ -621,51 +987,92 @@ class MainWindow(QMainWindow):
             return
         self._has_current_result = False
         self.export_button.setEnabled(False)
+        mode = self.analysis_mode_combo.currentData()
+        context: dict[str, Any] = {"mode": mode}
         try:
-            linecut = extract_linecut(
-                self._matrix,
-                self.orientation_combo.currentData(),
-                self.index_spin.value(),
-                self.start_spin.value(),
-                self.end_spin.value(),
-            ).copy()
+            if mode == "linecut":
+                linecut = extract_linecut(
+                    self._matrix,
+                    self.orientation_combo.currentData(),
+                    self.index_spin.value(),
+                    self.start_spin.value(),
+                    self.end_spin.value(),
+                ).copy()
+                positions = np.arange(self.start_spin.value(), self.end_spin.value() + 1)
+                self.signal_plot.clear()
+                self.signal_plot.plot(positions, linecut, pen=pg.mkPen(COLORS["accent"], width=1.6))
+                self.signal_plot.getViewBox().autoRange()
+                function = lambda cancelled: None if cancelled() else analyze_fft(linecut)
+                status = "正在计算一维 FFT…"
+                context["sample_count"] = linecut.size
+            else:
+                left, right = self.roi_left_spin.value(), self.roi_right_spin.value()
+                top, bottom = self.roi_top_spin.value(), self.roi_bottom_spin.value()
+                roi = extract_roi(self._matrix, left, top, right, bottom)
+                context["roi"] = (left, top, right, bottom)
+                context["sample_count"] = roi.size
+                if mode == "fft2d":
+                    function = lambda cancelled: analyze_fft2d(roi, cancelled=cancelled)
+                    status = "正在计算二维 FFT…"
+                elif mode == "autocorrelation":
+                    function = lambda cancelled: analyze_autocorrelation2d(roi, cancelled=cancelled)
+                    status = "正在计算二维自相关…"
+                else:
+                    window = int(self.local_window_combo.currentData())
+                    step = self.local_step_spin.value()
+                    function = lambda cancelled: analyze_local_texture(
+                        roi, window_size=window, step=step, cancelled=cancelled
+                    )
+                    status = "正在扫描局部纹理…"
         except AnalysisError as exc:
-            self.range_status.setText(str(exc))
+            target = self.range_status if mode == "linecut" else self.roi_status
+            target.setText(str(exc))
             return
-
-        positions = np.arange(self.start_spin.value(), self.end_spin.value() + 1)
-        self.signal_plot.clear()
-        self.signal_plot.plot(positions, linecut, pen=pg.mkPen(COLORS["accent"], width=1.6))
-        self.signal_plot.getViewBox().autoRange()
-
         self._analysis_generation += 1
         generation = self._analysis_generation
-        self._set_busy(True, "正在计算 FFT…")
-        task = FunctionTask(
-            generation,
-            lambda cancelled: None if cancelled() else analyze_fft(linecut),
-        )
-        task.signals.result.connect(lambda job, result: self._analysis_succeeded(job, result, linecut.size))
+        self._set_busy(True, status)
+        task = FunctionTask(generation, function)
+        task.signals.result.connect(lambda job, result: self._analysis_succeeded(job, result, context))
         task.signals.error.connect(self._analysis_failed)
         task.signals.finished.connect(lambda _: self._task_finished(task))
         self._active_tasks.add(task)
         QThreadPool.globalInstance().start(task)
 
-    def _analysis_succeeded(self, generation: int, result: object, sample_count: int) -> None:
+    def _analysis_succeeded(self, generation: int, result: object, context: dict[str, Any]) -> None:
         if generation != self._analysis_generation:
             return
-        fft_result = result if isinstance(result, FFTResult) else None
-        if fft_result is None:
-            self._analysis_failed(generation, "FFT 返回了无效结果。")
+        mode = context["mode"]
+        if mode == "linecut" and isinstance(result, FFTResult):
+            self._render_spectrum(result)
+        elif mode == "fft2d" and isinstance(result, FFT2DResult):
+            self._render_fft2d(result, context["roi"])
+        elif mode == "autocorrelation" and isinstance(result, Autocorrelation2DResult):
+            self._render_autocorrelation(result, context["roi"])
+        elif mode == "local_texture" and isinstance(result, LocalTextureResult):
+            self._render_local_texture(result, context["roi"])
+        else:
+            self._analysis_failed(generation, "分析返回了无效结果。")
             return
-        self._render_spectrum(fft_result)
         self._has_current_result = True
+        self._result_mode = mode
+        self._result_roi = context.get("roi")
         self._set_busy(False)
-        self.header_status.setText(f"已分析 {sample_count:,} 个像素")
+        self.header_status.setText(f"已分析 {context['sample_count']:,} 个像素")
         self.header_status.setObjectName("StatusGood")
         self.header_status.style().unpolish(self.header_status)
         self.header_status.style().polish(self.header_status)
         self.export_button.setEnabled(True)
+
+    @Slot()
+    def cancel_analysis(self) -> None:
+        if not self._active_tasks:
+            return
+        self._analysis_generation += 1
+        self._load_generation += 1
+        self.header_status.setText("正在停止后台任务…")
+        self.cancel_button.setEnabled(False)
+        for task in tuple(self._active_tasks):
+            task.cancel()
 
     def _analysis_failed(self, generation: int, message: str) -> None:
         if generation != self._analysis_generation:
@@ -675,8 +1082,9 @@ class MainWindow(QMainWindow):
         self.header_status.setObjectName("StatusError")
         self.header_status.style().unpolish(self.header_status)
         self.header_status.style().polish(self.header_status)
-        self.range_status.setText(message)
-        self.range_status.setStyleSheet(f"color: {COLORS['danger']};")
+        target = self.range_status if self.analysis_mode_combo.currentData() == "linecut" else self.roi_status
+        target.setText(message)
+        target.setStyleSheet(f"color: {COLORS['danger']};")
         self._has_current_result = False
         self.export_button.setEnabled(False)
 
@@ -750,18 +1158,250 @@ class MainWindow(QMainWindow):
         self.periodicity_label.style().unpolish(self.periodicity_label)
         self.periodicity_label.style().polish(self.periodicity_label)
 
+    @staticmethod
+    def _axis_rect(x_axis: np.ndarray, y_axis: np.ndarray) -> QRectF:
+        x_step = float(abs(x_axis[1] - x_axis[0])) if x_axis.size > 1 else 1.0
+        y_step = float(abs(y_axis[1] - y_axis[0])) if y_axis.size > 1 else 1.0
+        return QRectF(
+            float(x_axis[0]) - x_step / 2.0,
+            float(y_axis[0]) - y_step / 2.0,
+            float(x_axis[-1] - x_axis[0]) + x_step,
+            float(y_axis[-1] - y_axis[0]) + y_step,
+        )
+
+    def _show_two_d_image(
+        self,
+        values: np.ndarray,
+        x_axis: np.ndarray,
+        y_axis: np.ndarray,
+        *,
+        x_label: str,
+        y_label: str,
+        palette: str = "thermal",
+        levels: tuple[float, float] | None = None,
+    ) -> None:
+        self.two_d_plot.clear()
+        self._peak_items.clear()
+        self.two_d_image = pg.ImageItem(axisOrder="row-major")
+        finite = values[np.isfinite(values)]
+        if levels is None:
+            if finite.size:
+                low, high = float(np.min(finite)), float(np.max(finite))
+                if low == high:
+                    high = low + 1.0
+                levels = (low, high)
+            else:
+                levels = (0.0, 1.0)
+        colors = {
+            "thermal": [(15, 24, 31), (31, 72, 89), (101, 183, 200), (226, 184, 107)],
+            "angle": [(101, 183, 200), (226, 184, 107), (122, 161, 120), (101, 183, 200)],
+        }[palette]
+        color_map = pg.ColorMap(np.linspace(0.0, 1.0, len(colors)), colors)
+        self.two_d_image.setLookupTable(color_map.getLookupTable(0.0, 1.0, 256))
+        self.two_d_image.setImage(values, autoLevels=False, levels=levels)
+        self.two_d_image.setRect(self._axis_rect(x_axis, y_axis))
+        self.two_d_plot.addItem(self.two_d_image)
+        self.two_d_plot.setLabel("bottom", x_label)
+        self.two_d_plot.setLabel("left", y_label)
+        self.two_d_plot.getViewBox().autoRange()
+        self.two_d_range_label.setText(f"显示范围 {levels[0]:.4g} … {levels[1]:.4g}")
+
+    def _set_two_d_summary(self, text: str, good: bool) -> None:
+        self.two_d_summary.setText(text)
+        self.two_d_summary.setObjectName("StatusGood" if good else "StatusWarn")
+        self.two_d_summary.style().unpolish(self.two_d_summary)
+        self.two_d_summary.style().polish(self.two_d_summary)
+
+    def _render_fft2d(self, result: FFT2DResult, roi: tuple[int, int, int, int]) -> None:
+        left, top, right, bottom = roi
+        self._last_local_result = None
+        self.local_layer_combo.hide()
+        self._show_two_d_image(
+            result.spectrum_db,
+            result.fx,
+            result.fy,
+            x_label="fx · 列方向 (cycles/pixel)",
+            y_label="fy · 行方向向下 (cycles/pixel)",
+        )
+        self.two_d_range_label.setText(f"对数功率谱 (dB) · {self.two_d_range_label.text()}")
+        if result.peaks:
+            scatter = pg.ScatterPlotItem(
+                [peak.fx for peak in result.peaks],
+                [peak.fy for peak in result.peaks],
+                size=9,
+                brush=pg.mkBrush(COLORS["warning"]),
+                pen=pg.mkPen(COLORS["canvas"], width=1),
+            )
+            self.two_d_plot.addItem(scatter)
+            self._peak_items.append(scatter)
+            for rank, peak in enumerate(result.peaks, start=1):
+                label = pg.TextItem(f"#{rank}", color=COLORS["warning"], anchor=(0.5, 1.3))
+                label.setPos(peak.fx, peak.fy)
+                self.two_d_plot.addItem(label)
+                self._peak_items.append(label)
+        self.two_d_table.setColumnCount(6)
+        self.two_d_table.setHorizontalHeaderLabels(["#", "fx", "fy", "周期 px", "条纹方向 °", "SNR dB"])
+        self.two_d_table.setRowCount(len(result.peaks))
+        for row, peak in enumerate(result.peaks):
+            values = (
+                str(row + 1),
+                f"{peak.fx:.5f}",
+                f"{peak.fy:.5f}",
+                f"{peak.period:.2f}",
+                f"{peak.stripe_angle_deg:.1f}",
+                f"{peak.snr_db:.1f}",
+            )
+            for column, value in enumerate(values):
+                self.two_d_table.setItem(row, column, QTableWidgetItem(value))
+        roi_text = f"ROI [行 {top}–{bottom}, 列 {left}–{right}] · {right-left+1}×{bottom-top+1}"
+        detail = f" · 主周期 {result.peaks[0].period:.2f} px" if result.peaks else " · 未发现可靠频点"
+        if result.warning:
+            detail += f" · {result.warning}"
+        self._set_two_d_summary(roi_text + detail, bool(result.peaks))
+
+    def _render_autocorrelation(
+        self, result: Autocorrelation2DResult, roi: tuple[int, int, int, int]
+    ) -> None:
+        left, top, right, bottom = roi
+        self._last_local_result = None
+        self.local_layer_combo.hide()
+        self._show_two_d_image(
+            result.correlation,
+            result.dx,
+            result.dy,
+            x_label="Δ列 (pixels)",
+            y_label="Δ行 · 正方向向下 (pixels)",
+            levels=(-1.0, 1.0),
+        )
+        points_x = [0.0, *[float(peak.dx) for peak in result.peaks]]
+        points_y = [0.0, *[float(peak.dy) for peak in result.peaks]]
+        scatter = pg.ScatterPlotItem(
+            points_x,
+            points_y,
+            size=9,
+            brush=pg.mkBrush(COLORS["warning"]),
+            pen=pg.mkPen(COLORS["canvas"], width=1),
+        )
+        self.two_d_plot.addItem(scatter)
+        self._peak_items.append(scatter)
+        origin_label = pg.TextItem("(0, 0)", color=COLORS["warning"], anchor=(0.5, 1.3))
+        origin_label.setPos(0.0, 0.0)
+        self.two_d_plot.addItem(origin_label)
+        self._peak_items.append(origin_label)
+        self.two_d_table.setColumnCount(6)
+        self.two_d_table.setHorizontalHeaderLabels(["#", "Δ列", "Δ行", "距离 px", "方向 °", "相关系数"])
+        self.two_d_table.setRowCount(len(result.peaks))
+        for row, peak in enumerate(result.peaks):
+            values = (
+                str(row + 1), str(peak.dx), str(peak.dy), f"{peak.distance:.2f}",
+                f"{peak.angle_deg:.1f}", f"{peak.correlation:.3f}",
+            )
+            for column, value in enumerate(values):
+                self.two_d_table.setItem(row, column, QTableWidgetItem(value))
+        roi_text = f"ROI [行 {top}–{bottom}, 列 {left}–{right}] · {right-left+1}×{bottom-top+1}"
+        detail = f" · 首个重复位移 ({result.peaks[0].dx}, {result.peaks[0].dy})" if result.peaks else " · 未发现可靠重复位移"
+        if result.warning:
+            detail += f" · {result.warning}"
+        self._set_two_d_summary(roi_text + detail, bool(result.peaks))
+
+    def _render_local_texture(
+        self, result: LocalTextureResult, roi: tuple[int, int, int, int]
+    ) -> None:
+        self._last_local_result = result
+        self._last_local_roi = roi
+        self.local_layer_combo.show()
+        self._render_local_layer()
+        valid = np.isfinite(result.periods)
+        median_period = float(np.nanmedian(result.periods)) if np.any(valid) else float("nan")
+        median_angle = float(np.nanmedian(result.stripe_angles_deg)) if np.any(valid) else float("nan")
+        self.two_d_table.setColumnCount(6)
+        self.two_d_table.setHorizontalHeaderLabels(
+            ["有效窗口", "总窗口", "窗口 px", "步长 px", "中位周期 px", "中位方向 °"]
+        )
+        self.two_d_table.setRowCount(1)
+        values = (
+            str(int(np.count_nonzero(valid))),
+            str(result.periods.size),
+            str(result.window_size),
+            str(result.step),
+            "—" if not np.isfinite(median_period) else f"{median_period:.2f}",
+            "—" if not np.isfinite(median_angle) else f"{median_angle:.1f}",
+        )
+        for column, value in enumerate(values):
+            self.two_d_table.setItem(0, column, QTableWidgetItem(value))
+        left, top, right, bottom = roi
+        detail = f"有效 {result.valid_fraction:.0%}"
+        if result.warning:
+            detail += f" · {result.warning}"
+        self._set_two_d_summary(
+            f"ROI [行 {top}–{bottom}, 列 {left}–{right}] · {right-left+1}×{bottom-top+1} · {detail}",
+            bool(np.any(valid)),
+        )
+
+    def _render_local_layer(self, _index: int = 0) -> None:
+        result = self._last_local_result
+        if result is None or not hasattr(self, "_last_local_roi"):
+            return
+        left, top, _, _ = self._last_local_roi
+        x_axis = result.x_centers + left - 1
+        y_axis = result.y_centers + top - 1
+        layer = self.local_layer_combo.currentData()
+        if layer == "angle":
+            values = result.stripe_angles_deg
+            levels = (0.0, 180.0)
+            palette = "angle"
+            label = "条纹方向 (°，从右方顺时针)"
+        elif layer == "confidence":
+            values = result.confidences.copy()
+            values[~np.isfinite(result.periods)] = np.nan
+            levels = (0.0, 1.0)
+            palette = "thermal"
+            label = "置信度 (0–1)"
+        else:
+            values = result.periods
+            finite = values[np.isfinite(values)]
+            levels = (float(np.min(finite)), float(np.max(finite))) if finite.size else (0.0, 1.0)
+            if levels[0] == levels[1]:
+                levels = (levels[0], levels[0] + 1.0)
+            palette = "thermal"
+            label = "主周期 (pixels/cycle)"
+        self._show_two_d_image(
+            values,
+            x_axis,
+            y_axis,
+            x_label="原图列（1-based）",
+            y_label="原图行（1-based，向下）",
+            palette=palette,
+            levels=levels,
+        )
+        self.two_d_range_label.setText(
+            f"{label} · 显示范围 {levels[0]:.4g} … {levels[1]:.4g} · 无可靠峰窗口透明"
+        )
+
     def _task_finished(self, task: FunctionTask) -> None:
         self._active_tasks.discard(task)
         if self._closing and not self._active_tasks:
             QTimer.singleShot(0, self.close)
+        elif not self._active_tasks and self._busy:
+            self._set_busy(False)
+            self.header_status.setText("任务已取消")
 
     @Slot()
     def export_analysis_png(self) -> None:
         if not self.export_button.isEnabled() or not self._has_current_result:
             return
-        suggested = "luma_fft_analysis.png"
-        if self._current_path:
-            suggested = f"{self._current_path.stem}_fft.png"
+        stem = self._current_path.stem if self._current_path else "luma_matrix"
+        mode = self._result_mode or "analysis"
+        if mode == "linecut":
+            suggested = f"{stem}_linecut_fft.png"
+        else:
+            left, top, right, bottom = self._result_roi or (
+                self.roi_left_spin.value(),
+                self.roi_top_spin.value(),
+                self.roi_right_spin.value(),
+                self.roi_bottom_spin.value(),
+            )
+            suggested = f"{stem}_{mode}_r{top}-{bottom}_c{left}-{right}.png"
         selected, _ = QFileDialog.getSaveFileName(
             self,
             "导出分析图",
@@ -785,7 +1425,7 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, event: Any) -> None:
         urls = event.mimeData().urls()
-        if urls and not self.progress.isVisible():
+        if urls and not self._busy:
             self.load_path(Path(urls[0].toLocalFile()))
             event.acceptProposedAction()
 
@@ -824,7 +1464,7 @@ def main() -> int:
     app = QApplication(qt_arguments)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("LumaTools")
-    app.setApplicationVersion("0.1.0")
+    app.setApplicationVersion("0.2.0")
     app.setWindowIcon(create_app_icon())
     apply_theme(app)
     log_path = _configure_logging()
@@ -848,7 +1488,7 @@ def main() -> int:
         def finish_smoke_test() -> None:
             nonlocal attempts
             attempts += 1
-            if not window.progress.isVisible() and window.export_button.isEnabled():
+            if not window._busy and window.export_button.isEnabled():
                 print("LumaMatrixStudio GUI smoke-test: OK")
                 app.exit(0)
                 return

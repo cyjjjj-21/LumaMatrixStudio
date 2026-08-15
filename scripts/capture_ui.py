@@ -20,6 +20,7 @@ def main() -> int:
     window = MainWindow()
     width = int(sys.argv[2]) if len(sys.argv) > 2 else 1380
     height = int(sys.argv[3]) if len(sys.argv) > 3 else 860
+    mode = sys.argv[4] if len(sys.argv) > 4 else "linecut"
     window.resize(width, height)
     window.show()
     window.load_demo()
@@ -37,7 +38,16 @@ def main() -> int:
         app.exit(0)
 
     def capture_when_ready() -> None:
-        if window.progress.isVisible():
+        if window._busy:
+            QTimer.singleShot(50, capture_when_ready)
+            return
+        if window.analysis_mode_combo.currentData() != mode:
+            index = window.analysis_mode_combo.findData(mode)
+            if index < 0:
+                app.exit(2)
+                return
+            window.analysis_mode_combo.setCurrentIndex(index)
+            window.start_analysis()
             QTimer.singleShot(50, capture_when_ready)
             return
         QTimer.singleShot(300, capture_final)

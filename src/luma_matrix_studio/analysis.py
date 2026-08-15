@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -10,6 +11,10 @@ from numpy.typing import NDArray
 Orientation = Literal["vertical", "horizontal"]
 MIN_FFT_SAMPLES = 16
 MAX_FFT_SAMPLES = 262_144
+MIN_2D_SIDE = 32
+MAX_2D_ROI_CELLS = 8_388_608
+MAX_2D_DISPLAY_SIDE = 1024
+MAX_LOCAL_TILES = 1024
 
 
 class AnalysisError(ValueError):
@@ -34,6 +39,58 @@ class FFTResult:
     is_periodic: bool
     warning: str | None
     threshold_db: float
+
+
+@dataclass(frozen=True)
+class SpectralPeak2D:
+    fx: float
+    fy: float
+    period: float
+    frequency_angle_deg: float
+    stripe_angle_deg: float
+    snr_db: float
+    band_power_share: float
+
+
+@dataclass(frozen=True)
+class FFT2DResult:
+    spectrum_db: NDArray[np.float32]
+    fx: NDArray[np.float64]
+    fy: NDArray[np.float64]
+    peaks: tuple[SpectralPeak2D, ...]
+    is_periodic: bool
+    warning: str | None
+
+
+@dataclass(frozen=True)
+class AutocorrelationPeak:
+    dx: int
+    dy: int
+    distance: float
+    angle_deg: float
+    correlation: float
+
+
+@dataclass(frozen=True)
+class Autocorrelation2DResult:
+    correlation: NDArray[np.float32]
+    dx: NDArray[np.float64]
+    dy: NDArray[np.float64]
+    peaks: tuple[AutocorrelationPeak, ...]
+    warning: str | None
+
+
+@dataclass(frozen=True)
+class LocalTextureResult:
+    periods: NDArray[np.float32]
+    stripe_angles_deg: NDArray[np.float32]
+    confidences: NDArray[np.float32]
+    x_centers: NDArray[np.float64]
+    y_centers: NDArray[np.float64]
+    window_size: int
+    step: int
+    valid_fraction: float
+    warning: str | None
 
 
 def extract_linecut(
@@ -248,3 +305,373 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
 
     peaks = tuple(peak for _, peak in selected)
     return FFTResult(frequencies, amplitudes, peaks, bool(peaks), warning, threshold_db)
+
+
+def extract_roi(
+    matrix: NDArray[np.float64], left: int, top: int, right: int, bottom: int
+) -> NDArray[np.float64]:
+    """Return a 1-based, inclusive rectangular view into the original matrix."""
+    values = np.asarray(matrix)
+    if values.ndim != 2 or values.size == 0:
+        raise AnalysisError("尚未载入有效的二维矩阵。")
+    rows, columns = values.shape
+    if left > right or top > bottom:
+        raise AnalysisError("ROI 的左边界不能大于右边界，上边界不能大于下边界。")
+    if not (1 <= left <= right <= columns and 1 <= top <= bottom <= rows):
+        raise AnalysisError(f"ROI 必须位于图像范围内（列 1–{columns}，行 1–{rows}）。")
+    return values[top - 1 : bottom, left - 1 : right]
+
+
+def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
+    if cancelled is not None and cancelled():
+        raise AnalysisError("分析已取消。")
+
+
+def _validate_2d(values: NDArray[np.float64], *, purpose: str) -> tuple[int, int]:
+    if values.ndim != 2 or values.size == 0:
+        raise AnalysisError(f"{purpose} 输入必须是非空二维 ROI。")
+    height, width = values.shape
+    if height < MIN_2D_SIDE or width < MIN_2D_SIDE:
+        raise AnalysisError(
+            f"{purpose} 的 ROI 宽和高都至少需要 {MIN_2D_SIDE} 个像素。"
+        )
+    if values.size > MAX_2D_ROI_CELLS:
+        raise AnalysisError(
+            f"二维 ROI 最多支持 {MAX_2D_ROI_CELLS:,} 个像素；请缩小分析范围。"
+        )
+    if not np.all(np.isfinite(values)):
+        raise AnalysisError("ROI 中存在 NaN 或无穷值。")
+    return height, width
+
+
+def _prepare_2d(
+    values: NDArray[np.float64], cancelled: Callable[[], bool] | None
+) -> tuple[NDArray[np.float32], str | None]:
+    """Scale, remove a fitted plane, and apply a separable Hann window."""
+    _check_cancelled(cancelled)
+    source = np.asarray(values, dtype=np.float64)
+    height, width = source.shape
+    input_scale = float(np.max(np.abs(source)))
+    if input_scale == 0.0:
+        return np.zeros(source.shape, dtype=np.float32), "ROI 为常量，无法识别周期。"
+
+    work = np.asarray(source / input_scale, dtype=np.float32)
+    mean = float(np.mean(work, dtype=np.float64))
+    x = np.arange(width, dtype=np.float32) - np.float32((width - 1) / 2.0)
+    y = np.arange(height, dtype=np.float32) - np.float32((height - 1) / 2.0)
+    column_profile = np.mean(work, axis=0, dtype=np.float64) - mean
+    row_profile = np.mean(work, axis=1, dtype=np.float64) - mean
+    x_denominator = float(np.dot(x.astype(np.float64), x.astype(np.float64)))
+    y_denominator = float(np.dot(y.astype(np.float64), y.astype(np.float64)))
+    x_slope = 0.0 if x_denominator == 0.0 else float(np.dot(column_profile, x) / x_denominator)
+    y_slope = 0.0 if y_denominator == 0.0 else float(np.dot(row_profile, y) / y_denominator)
+    work -= np.float32(mean)
+    work -= np.float32(y_slope) * y[:, None]
+    work -= np.float32(x_slope) * x[None, :]
+    _check_cancelled(cancelled)
+
+    variation = float(np.max(np.abs(work)))
+    if variation <= np.finfo(np.float32).eps * 64.0:
+        return np.zeros(source.shape, dtype=np.float32), "ROI 为常量或近常量，无法识别周期。"
+    work *= np.hanning(height).astype(np.float32)[:, None]
+    work *= np.hanning(width).astype(np.float32)[None, :]
+    return work, None
+
+
+def _power_spectrum(
+    prepared: NDArray[np.float32], cancelled: Callable[[], bool] | None
+) -> NDArray[np.float32]:
+    _check_cancelled(cancelled)
+    spectrum = np.fft.rfft2(prepared)
+    _check_cancelled(cancelled)
+    power = np.asarray(spectrum.real * spectrum.real + spectrum.imag * spectrum.imag, dtype=np.float32)
+    del spectrum
+    return np.fft.fftshift(power, axes=0)
+
+
+def _detect_spectral_peaks(
+    power: NDArray[np.float32], image_shape: tuple[int, int], max_peaks: int
+) -> tuple[SpectralPeak2D, ...]:
+    height, width = image_shape
+    fy_axis = np.fft.fftshift(np.fft.fftfreq(height))
+    fx_axis = np.fft.rfftfreq(width)
+    flat = power.ravel()
+    if flat.size == 0 or float(np.max(flat)) <= np.finfo(np.float32).tiny:
+        return ()
+
+    sample_step = max(1, flat.size // 250_000)
+    sample = flat[::sample_step]
+    positive = sample[sample > np.finfo(np.float32).tiny]
+    noise_floor = max(float(np.median(positive)) if positive.size else 0.0, np.finfo(np.float32).tiny)
+    total_power = max(float(np.sum(power, dtype=np.float64)), np.finfo(np.float64).tiny)
+    candidate_count = min(flat.size, max(512, max_peaks * 128))
+    candidate_indices = np.argpartition(flat, flat.size - candidate_count)[-candidate_count:]
+    candidate_indices = candidate_indices[np.argsort(flat[candidate_indices])[::-1]]
+    min_share = max(0.008, 32.0 / max(1, power.size))
+    independent_bins = max(2, power.size)
+    # For exponential FFT-bin power, this family-wise threshold keeps the
+    # chance that any independent noise bin crosses the gate near 1e-4.
+    fap_ratio = np.log(independent_bins / 1.0e-4) / np.log(2.0)
+    snr_threshold_db = max(12.0, 10.0 * np.log10(fap_ratio))
+
+    ranked: list[tuple[float, int, int, SpectralPeak2D]] = []
+    for flat_index in candidate_indices:
+        iy, ix = np.unravel_index(int(flat_index), power.shape)
+        fx = float(fx_axis[ix])
+        fy = float(fy_axis[iy])
+        cycles = np.hypot(fx * width, fy * height)
+        if cycles < 2.0:
+            continue
+        # rfft already removes the general conjugate. On the self-conjugate
+        # x axes, retain only one member of the +/-fy pair.
+        is_self_conjugate_x = ix == 0 or (width % 2 == 0 and ix == power.shape[1] - 1)
+        is_y_nyquist = height % 2 == 0 and iy == 0
+        if is_self_conjugate_x and fy < 0.0 and not is_y_nyquist:
+            continue
+        y0, y1 = max(0, iy - 2), min(power.shape[0], iy + 3)
+        x0, x1 = max(0, ix - 2), min(power.shape[1], ix + 3)
+        local = power[y0:y1, x0:x1]
+        peak_power = float(power[iy, ix])
+        if peak_power < float(np.max(local)):
+            continue
+        band_share = float(np.sum(local, dtype=np.float64) / total_power)
+        snr_db = 10.0 * np.log10(max(peak_power, np.finfo(np.float32).tiny) / noise_floor)
+        if snr_db < snr_threshold_db or band_share < min_share:
+            continue
+
+        def parabolic_offset(lower: float, center: float, upper: float) -> float:
+            lower_log = np.log(max(lower, np.finfo(np.float32).tiny))
+            center_log = np.log(max(center, np.finfo(np.float32).tiny))
+            upper_log = np.log(max(upper, np.finfo(np.float32).tiny))
+            denominator = lower_log - 2.0 * center_log + upper_log
+            if abs(denominator) <= np.finfo(np.float64).eps:
+                return 0.0
+            return float(np.clip(0.5 * (lower_log - upper_log) / denominator, -0.5, 0.5))
+
+        refined_fx = fx
+        refined_fy = fy
+        if 0 < ix < power.shape[1] - 1:
+            refined_fx += parabolic_offset(
+                float(power[iy, ix - 1]), peak_power, float(power[iy, ix + 1])
+            ) / width
+        if 0 < iy < power.shape[0] - 1:
+            refined_fy += parabolic_offset(
+                float(power[iy - 1, ix]), peak_power, float(power[iy + 1, ix])
+            ) / height
+
+        frequency = float(np.hypot(refined_fx, refined_fy))
+        if frequency <= 0.0:
+            continue
+        frequency_angle = float(np.degrees(np.arctan2(refined_fy, refined_fx)) % 180.0)
+        peak = SpectralPeak2D(
+            fx=refined_fx,
+            fy=refined_fy,
+            period=1.0 / frequency,
+            frequency_angle_deg=frequency_angle,
+            stripe_angle_deg=(frequency_angle + 90.0) % 180.0,
+            snr_db=float(snr_db),
+            band_power_share=band_share,
+        )
+        ranked.append((peak_power, iy, ix, peak))
+
+    ranked.sort(key=lambda item: -item[0])
+    selected: list[tuple[int, int, SpectralPeak2D]] = []
+    for _, iy, ix, peak in ranked:
+        if any(
+            min(abs(iy - chosen_y), power.shape[0] - abs(iy - chosen_y)) <= 2
+            and abs(ix - chosen_x) <= 2
+            for chosen_y, chosen_x, _ in selected
+        ):
+            continue
+        selected.append((iy, ix, peak))
+        if len(selected) >= max_peaks:
+            break
+    return tuple(item[2] for item in selected)
+
+
+def _display_view(
+    values: NDArray[np.float32], x_axis: NDArray[np.float64], y_axis: NDArray[np.float64]
+) -> tuple[NDArray[np.float32], NDArray[np.float64], NDArray[np.float64]]:
+    y_step = max(1, int(np.ceil(values.shape[0] / MAX_2D_DISPLAY_SIDE)))
+    x_step = max(1, int(np.ceil(values.shape[1] / MAX_2D_DISPLAY_SIDE)))
+    return values[::y_step, ::x_step].copy(), x_axis[::x_step], y_axis[::y_step]
+
+
+def analyze_fft2d(
+    roi: NDArray[np.float64],
+    max_peaks: int = 5,
+    cancelled: Callable[[], bool] | None = None,
+) -> FFT2DResult:
+    """Analyze periodic structure inside one caller-selected rectangular ROI."""
+    values = np.asarray(roi)
+    height, width = _validate_2d(values, purpose="二维 FFT")
+    if max_peaks < 1:
+        raise AnalysisError("频点数量必须至少为 1。")
+    prepared, warning = _prepare_2d(values, cancelled)
+    if warning is not None:
+        fx = np.fft.rfftfreq(width)
+        fy = np.fft.fftshift(np.fft.fftfreq(height))
+        empty = np.zeros((height, width // 2 + 1), dtype=np.float32)
+        display, display_fx, display_fy = _display_view(empty, fx, fy)
+        return FFT2DResult(display, display_fx, display_fy, (), False, warning)
+
+    power = _power_spectrum(prepared, cancelled)
+    del prepared
+    _check_cancelled(cancelled)
+    peaks = _detect_spectral_peaks(power, (height, width), max_peaks)
+    _check_cancelled(cancelled)
+    spectrum_db = np.asarray(10.0 * np.log10(power + np.finfo(np.float32).tiny), dtype=np.float32)
+    del power
+    finite = spectrum_db[np.isfinite(spectrum_db)]
+    if finite.size:
+        floor = float(np.percentile(finite, 5.0))
+        ceiling = float(np.max(finite))
+        spectrum_db = np.clip(spectrum_db, max(floor, ceiling - 80.0), ceiling)
+    display, display_fx, display_fy = _display_view(
+        spectrum_db, np.fft.rfftfreq(width), np.fft.fftshift(np.fft.fftfreq(height))
+    )
+    return FFT2DResult(display, display_fx, display_fy, peaks, bool(peaks), warning)
+
+
+def analyze_autocorrelation2d(
+    roi: NDArray[np.float64],
+    max_peaks: int = 5,
+    cancelled: Callable[[], bool] | None = None,
+) -> Autocorrelation2DResult:
+    """Return normalized circular 2D autocorrelation for the selected ROI."""
+    values = np.asarray(roi)
+    height, width = _validate_2d(values, purpose="二维自相关")
+    if max_peaks < 1:
+        raise AnalysisError("位移峰数量必须至少为 1。")
+    prepared, warning = _prepare_2d(values, cancelled)
+    if warning is not None:
+        empty = np.zeros((height, width), dtype=np.float32)
+        dx = np.fft.fftshift(np.fft.fftfreq(width) * width)
+        dy = np.fft.fftshift(np.fft.fftfreq(height) * height)
+        display, display_dx, display_dy = _display_view(empty, dx, dy)
+        return Autocorrelation2DResult(display, display_dx, display_dy, (), warning)
+
+    _check_cancelled(cancelled)
+    spectrum = np.fft.rfft2(prepared)
+    _check_cancelled(cancelled)
+    power = spectrum.real * spectrum.real + spectrum.imag * spectrum.imag
+    del spectrum, prepared
+    _check_cancelled(cancelled)
+    correlation = np.asarray(np.fft.irfft2(power, s=(height, width)), dtype=np.float32)
+    del power
+    correlation = np.fft.fftshift(correlation)
+    center_value = float(correlation[height // 2, width // 2])
+    if center_value > np.finfo(np.float32).tiny:
+        correlation /= center_value
+    _check_cancelled(cancelled)
+
+    dx_axis = np.fft.fftshift(np.fft.fftfreq(width) * width)
+    dy_axis = np.fft.fftshift(np.fft.fftfreq(height) * height)
+    flat = correlation.ravel()
+    candidate_count = min(flat.size, max(1024, max_peaks * 256))
+    candidate_indices = np.argpartition(flat, flat.size - candidate_count)[-candidate_count:]
+    candidate_indices = candidate_indices[np.argsort(flat[candidate_indices])[::-1]]
+    selected: list[tuple[int, int, AutocorrelationPeak]] = []
+    for flat_index in candidate_indices:
+        iy, ix = np.unravel_index(int(flat_index), correlation.shape)
+        dx = int(round(float(dx_axis[ix])))
+        dy = int(round(float(dy_axis[iy])))
+        distance = float(np.hypot(dx, dy))
+        if distance < 2.0 or dy < 0 or (dy == 0 and dx <= 0):
+            continue
+        value = float(correlation[iy, ix])
+        if value < 0.15:
+            continue
+        y0, y1 = max(0, iy - 2), min(height, iy + 3)
+        x0, x1 = max(0, ix - 2), min(width, ix + 3)
+        if value < float(np.max(correlation[y0:y1, x0:x1])):
+            continue
+        if any(abs(dx - item.dx) <= 2 and abs(dy - item.dy) <= 2 for _, _, item in selected):
+            continue
+        angle = float(np.degrees(np.arctan2(dy, dx)) % 360.0)
+        selected.append((iy, ix, AutocorrelationPeak(dx, dy, distance, angle, value)))
+        if len(selected) >= max_peaks:
+            break
+
+    display, display_dx, display_dy = _display_view(correlation, dx_axis, dy_axis)
+    return Autocorrelation2DResult(
+        display,
+        display_dx,
+        display_dy,
+        tuple(item[2] for item in selected),
+        warning,
+    )
+
+
+def analyze_local_texture(
+    roi: NDArray[np.float64],
+    window_size: int = 128,
+    step: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> LocalTextureResult:
+    """Estimate dominant local period, stripe direction, and confidence per tile."""
+    values = np.asarray(roi)
+    height, width = _validate_2d(values, purpose="局部纹理")
+    if window_size < MIN_2D_SIDE:
+        raise AnalysisError(f"局部窗口至少需要 {MIN_2D_SIDE}×{MIN_2D_SIDE} 像素。")
+    if window_size > min(height, width):
+        raise AnalysisError("局部窗口不能大于 ROI 的宽或高。")
+    actual_step = window_size // 2 if step is None else step
+    if actual_step < 1:
+        raise AnalysisError("局部纹理步长必须大于 0。")
+
+    def starts(length: int, stride: int) -> list[int]:
+        result = list(range(0, length - window_size + 1, stride))
+        last = length - window_size
+        if not result or result[-1] != last:
+            result.append(last)
+        return result
+
+    x_starts = starts(width, actual_step)
+    y_starts = starts(height, actual_step)
+    if len(x_starts) * len(y_starts) > MAX_LOCAL_TILES:
+        raise AnalysisError(
+            f"局部窗口数量超过 {MAX_LOCAL_TILES:,}；请增大窗口或步长。"
+        )
+
+    shape = (len(y_starts), len(x_starts))
+    periods = np.full(shape, np.nan, dtype=np.float32)
+    angles = np.full(shape, np.nan, dtype=np.float32)
+    confidences = np.zeros(shape, dtype=np.float32)
+    for row, y0 in enumerate(y_starts):
+        _check_cancelled(cancelled)
+        for column, x0 in enumerate(x_starts):
+            _check_cancelled(cancelled)
+            tile = values[y0 : y0 + window_size, x0 : x0 + window_size]
+            prepared, warning = _prepare_2d(tile, cancelled)
+            if warning is not None:
+                continue
+            power = _power_spectrum(prepared, cancelled)
+            peaks = _detect_spectral_peaks(power, tile.shape, 1)
+            if not peaks:
+                continue
+            peak = peaks[0]
+            confidence = min(1.0, max(0.0, (peak.snr_db - 10.0) / 30.0))
+            confidence *= min(1.0, peak.band_power_share / 0.2)
+            if confidence < 0.15:
+                continue
+            periods[row, column] = np.float32(peak.period)
+            angles[row, column] = np.float32(peak.stripe_angle_deg)
+            confidences[row, column] = np.float32(confidence)
+
+    valid = np.isfinite(periods)
+    valid_fraction = float(np.mean(valid))
+    warning = None if np.any(valid) else "没有局部窗口达到可靠性阈值；无效区域以透明显示。"
+    x_centers = np.asarray(x_starts, dtype=np.float64) + window_size / 2.0
+    y_centers = np.asarray(y_starts, dtype=np.float64) + window_size / 2.0
+    return LocalTextureResult(
+        periods,
+        angles,
+        confidences,
+        x_centers,
+        y_centers,
+        window_size,
+        actual_step,
+        valid_fraction,
+        warning,
+    )
