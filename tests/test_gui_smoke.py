@@ -44,6 +44,27 @@ def test_window_can_load_demo_and_render_result() -> None:
     window.close()
 
 
+def test_visible_candidate_peaks_are_rendered_without_claiming_periodicity() -> None:
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    count = 1024
+    pixels = np.arange(count)
+    signal = (
+        2.0 * np.sin(2.0 * np.pi * pixels / 17.0)
+        + 1.5 * np.sin(2.0 * np.pi * pixels / 43.0)
+        + np.sin(2.0 * np.pi * pixels / 9.0)
+        + np.random.default_rng(36).normal(scale=5.0, size=count)
+    )
+    window._install_matrix(np.repeat(signal[:, None], 8, axis=1), None)
+    _wait_for_worker(app, window)
+    assert window.peak_table.rowCount() == 3
+    assert all(window.peak_table.item(row, 0).text().startswith("C") for row in range(3))
+    assert "可见候选峰" in window.periodicity_label.text()
+    assert "尚未达到严格周期门槛" in window.periodicity_label.text()
+    assert window.export_button.isEnabled()
+    window.close()
+
+
 def test_roi_controls_sync_exact_inclusive_rectangle() -> None:
     app = QApplication.instance() or QApplication([])
     window = MainWindow()

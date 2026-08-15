@@ -3,8 +3,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+import luma_matrix_studio.analysis as analysis_module
 from luma_matrix_studio.analysis import (
     MAX_FFT_SAMPLES,
+    MAX_REGRESSION_CANDIDATES,
     MIN_FFT_SAMPLES,
     AnalysisError,
     analyze_fft,
@@ -86,6 +88,7 @@ def test_nyquist_alternating_signal_is_detected() -> None:
     result = analyze_fft(signal)
     assert result.peaks
     assert any(peak.frequency == pytest.approx(0.5) for peak in result.peaks)
+    assert not result.candidates
 
 
 def test_noise_does_not_force_five_peaks() -> None:
@@ -101,6 +104,141 @@ def test_white_noise_false_positive_rate_is_bounded() -> None:
         result = analyze_fft(np.random.default_rng(seed).normal(size=512))
         false_positives += int(result.is_periodic)
     assert false_positives <= 1
+
+
+def test_subtle_multifrequency_peaks_are_exposed_as_visible_candidates() -> None:
+    count = 1024
+    pixels = np.arange(count)
+    rng = np.random.default_rng(36)
+    signal = (
+        2.0 * np.sin(2.0 * np.pi * pixels / 17.0)
+        + 1.5 * np.sin(2.0 * np.pi * pixels / 43.0)
+        + 1.0 * np.sin(2.0 * np.pi * pixels / 9.0)
+        + rng.normal(scale=5.0, size=count)
+    )
+    result = analyze_fft(signal)
+    visible = (*result.peaks, *result.candidates)
+    assert result.candidates
+    for expected_period in (17.0, 43.0, 9.0):
+        assert any(peak.period == pytest.approx(expected_period, rel=0.06) for peak in visible)
+
+
+def test_total_visible_labels_have_bounded_white_noise_false_positive_rate() -> None:
+    labeled_spectra = 0
+    for count in (128, 512, 1024):
+        for seed in range(100):
+            result = analyze_fft(np.random.default_rng(seed).normal(size=count))
+            labeled_spectra += int(bool(result.peaks or result.candidates))
+    assert labeled_spectra <= 3
+
+
+def test_short_noisy_linecuts_do_not_create_candidate_storms() -> None:
+    labeled_spectra = 0
+    for count in (16, 24, 31, 32, 64):
+        for seed in range(100):
+            result = analyze_fft(np.random.default_rng(seed).normal(size=count))
+            labeled_spectra += int(bool(result.peaks or result.candidates))
+    assert labeled_spectra <= 5
+
+
+def test_colored_noise_does_not_claim_confirmed_periodicity() -> None:
+    confirmed = 0
+    candidate_labeled = 0
+    for coefficient in (0.9, 0.98):
+        for seed in range(100):
+            rng = np.random.default_rng(seed)
+            innovations = rng.normal(size=1024)
+            signal = np.empty(1024)
+            signal[0] = innovations[0]
+            for index in range(1, signal.size):
+                signal[index] = coefficient * signal[index - 1] + innovations[index]
+            result = analyze_fft(signal)
+            confirmed += int(bool(result.peaks))
+            candidate_labeled += int(bool(result.candidates))
+    assert confirmed == 0
+    assert candidate_labeled <= 2
+
+
+def test_regression_work_is_bounded_on_long_noisy_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    regression_calls = 0
+    original = analysis_module._sinusoid_explained_variance
+
+    def counted(signal: np.ndarray, frequency: float) -> float:
+        nonlocal regression_calls
+        regression_calls += 1
+        return original(signal, frequency)
+
+    monkeypatch.setattr(analysis_module, "_sinusoid_explained_variance", counted)
+    analyze_fft(np.random.default_rng(11).normal(size=32_768))
+    assert regression_calls <= MAX_REGRESSION_CANDIDATES
+
+
+def test_linecut_analysis_honors_cancellation() -> None:
+    checks = 0
+
+    def cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 3
+
+    with pytest.raises(AnalysisError, match="取消"):
+        analyze_fft(np.random.default_rng(2).normal(size=32_768), cancelled=cancelled)
+
+
+def test_local_quiet_band_peak_is_not_hidden_by_louder_spectral_regions() -> None:
+    count = 2048
+    rng = np.random.default_rng(0)
+    frequencies = np.fft.rfftfreq(count)
+    envelope = 0.35 + 9.65 / (1.0 + np.exp((frequencies - 0.28) / 0.02))
+    coefficients = (rng.normal(size=frequencies.size) + 1j * rng.normal(size=frequencies.size))
+    coefficients *= envelope
+    coefficients[0] = 0.0
+    background = np.fft.irfft(coefficients, n=count)
+    target_frequency = 0.37
+    pixels = np.arange(count)
+    signal = background + 0.03 * np.sin(2.0 * np.pi * target_frequency * pixels)
+
+    result = analyze_fft(signal)
+    target = next(
+        peak
+        for peak in result.candidates
+        if peak.frequency == pytest.approx(target_frequency, abs=2.0 / count)
+    )
+    assert target.local_snr_db > target.snr_db + 10.0
+    assert not any(
+        peak.frequency == pytest.approx(target_frequency, abs=2.0 / count)
+        for peak in result.peaks
+    )
+
+
+def test_confirmed_and_candidate_layers_do_not_duplicate_main_lobes() -> None:
+    count = 1024
+    pixels = np.arange(count)
+    signal = (
+        12.0 * np.sin(2.0 * np.pi * pixels / 16.0)
+        + 1.5 * np.sin(2.0 * np.pi * pixels / 41.0)
+        + np.random.default_rng(4).normal(scale=4.0, size=count)
+    )
+    result = analyze_fft(signal)
+    separation = 2.0 / count
+    assert all(
+        abs(confirmed.frequency - candidate.frequency) >= separation
+        for confirmed in result.peaks
+        for candidate in result.candidates
+    )
+    assert len(result.peaks) + len(result.candidates) <= 5
+
+
+def test_max_peaks_caps_confirmed_and_candidate_layers_together() -> None:
+    count = 1024
+    pixels = np.arange(count)
+    signal = (
+        12.0 * np.sin(2.0 * np.pi * pixels / 16.0)
+        + 1.5 * np.sin(2.0 * np.pi * pixels / 41.0)
+        + np.random.default_rng(4).normal(scale=4.0, size=count)
+    )
+    result = analyze_fft(signal, max_peaks=1)
+    assert len(result.peaks) + len(result.candidates) <= 1
 
 
 def test_peak_count_is_capped() -> None:

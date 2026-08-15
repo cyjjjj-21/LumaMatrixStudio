@@ -510,7 +510,10 @@ class MainWindow(QMainWindow):
         self.signal_plot.setLabel("left", "亮度")
         signal_panel.content_layout.addWidget(self.signal_plot, 1)
 
-        spectrum_panel = PlotPanel("单边 FFT 频谱", "仅标注通过显著性与主瓣去重规则的频点。")
+        spectrum_panel = PlotPanel(
+            "单边 FFT 频谱",
+            "琥珀色为严格确认峰；青色空心菱形为人眼可见候选峰。",
+        )
         self.spectrum_plot = pg.PlotWidget()
         self._configure_plot(self.spectrum_plot)
         self.spectrum_plot.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
@@ -521,9 +524,12 @@ class MainWindow(QMainWindow):
         peak_panel = PlotPanel("显著频点")
         self.periodicity_label = QLabel("等待分析")
         self.periodicity_label.setObjectName("StatusWarn")
+        self.periodicity_label.setWordWrap(True)
+        self.periodicity_label.setMinimumHeight(34)
         peak_panel.content_layout.addWidget(self.periodicity_label)
         self.peak_table = QTableWidget(0, 5)
-        self.peak_table.setHorizontalHeaderLabels(["#", "频率", "周期", "幅值", "SNR"])
+        self.peak_table.setHorizontalHeaderLabels(["#", "频率", "周期", "幅值", "局部 SNR"])
+        self.peak_table.setToolTip("# 表示严格确认峰；C 表示仅通过局部显著性规则的可见候选峰。")
         self.peak_table.verticalHeader().hide()
         self.peak_table.setAlternatingRowColors(True)
         self.peak_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1002,7 +1008,7 @@ class MainWindow(QMainWindow):
                 self.signal_plot.clear()
                 self.signal_plot.plot(positions, linecut, pen=pg.mkPen(COLORS["accent"], width=1.6))
                 self.signal_plot.getViewBox().autoRange()
-                function = lambda cancelled: None if cancelled() else analyze_fft(linecut)
+                function = lambda cancelled: analyze_fft(linecut, cancelled=cancelled)
                 status = "正在计算一维 FFT…"
                 context["sample_count"] = linecut.size
             else:
@@ -1130,14 +1136,48 @@ class MainWindow(QMainWindow):
                 self.spectrum_plot.addItem(label)
                 self._peak_items.append(label)
 
-        self.peak_table.setRowCount(len(result.peaks))
-        for row, peak in enumerate(result.peaks):
+        if result.candidates:
+            candidate_x = [peak.frequency for peak in result.candidates]
+            candidate_y = [peak.amplitude for peak in result.candidates]
+            scatter = pg.ScatterPlotItem(
+                candidate_x,
+                candidate_y,
+                symbol="d",
+                size=10,
+                brush=pg.mkBrush(0, 0, 0, 0),
+                pen=pg.mkPen(COLORS["accent"], width=1.8),
+            )
+            self.spectrum_plot.addItem(scatter)
+            self._peak_items.append(scatter)
+            for rank, peak in enumerate(result.candidates, start=1):
+                line = pg.InfiniteLine(
+                    pos=peak.frequency,
+                    angle=90,
+                    pen=pg.mkPen(COLORS["accent"], width=1, style=Qt.PenStyle.DotLine),
+                )
+                self.spectrum_plot.addItem(line)
+                self._peak_items.append(line)
+                label = pg.TextItem(
+                    text=f"C{rank}",
+                    color=COLORS["accent"],
+                    anchor=(0.5, 1.2),
+                )
+                label.setPos(peak.frequency, peak.amplitude)
+                self.spectrum_plot.addItem(label)
+                self._peak_items.append(label)
+
+        rows = [
+            *((f"#{rank}", peak) for rank, peak in enumerate(result.peaks, start=1)),
+            *((f"C{rank}", peak) for rank, peak in enumerate(result.candidates, start=1)),
+        ]
+        self.peak_table.setRowCount(len(rows))
+        for row, (label, peak) in enumerate(rows):
             values = (
-                str(row + 1),
+                label,
                 f"{peak.frequency:.5f}",
                 f"{peak.period:.2f}",
                 f"{peak.amplitude:.3g}",
-                f"{peak.snr_db:.1f}",
+                f"{peak.local_snr_db:.1f}",
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1150,6 +1190,13 @@ class MainWindow(QMainWindow):
                 f"检测到明显周期分量 · 主周期约 {strongest.period:.3f} 像素"
             )
             self.periodicity_label.setObjectName("StatusGood")
+        elif result.candidates:
+            strongest = result.candidates[0]
+            self.periodicity_label.setText(
+                f"发现 {len(result.candidates)} 个可见候选峰 · 最强候选周期约 "
+                f"{strongest.period:.3f} 像素 · 尚未达到严格周期门槛"
+            )
+            self.periodicity_label.setObjectName("StatusWarn")
         else:
             self.periodicity_label.setText("未检测到通过阈值的明显周期分量")
             self.periodicity_label.setObjectName("StatusWarn")
@@ -1464,7 +1511,7 @@ def main() -> int:
     app = QApplication(qt_arguments)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("LumaTools")
-    app.setApplicationVersion("0.2.0")
+    app.setApplicationVersion("0.2.1")
     app.setWindowIcon(create_app_icon())
     apply_theme(app)
     log_path = _configure_logging()

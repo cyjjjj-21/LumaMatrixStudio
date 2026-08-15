@@ -11,6 +11,7 @@ from numpy.typing import NDArray
 Orientation = Literal["vertical", "horizontal"]
 MIN_FFT_SAMPLES = 16
 MAX_FFT_SAMPLES = 262_144
+MAX_REGRESSION_CANDIDATES = 64
 MIN_2D_SIDE = 32
 MAX_2D_ROI_CELLS = 8_388_608
 MAX_2D_DISPLAY_SIDE = 1024
@@ -29,6 +30,8 @@ class SpectralPeak:
     snr_db: float
     band_power_share: float
     explained_variance: float
+    prominence_db: float = 0.0
+    local_snr_db: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class FFTResult:
     is_periodic: bool
     warning: str | None
     threshold_db: float
+    candidates: tuple[SpectralPeak, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -172,7 +176,39 @@ def _rescale_amplitudes(
     return np.nan_to_num(amplitudes, nan=0.0, posinf=limit, neginf=0.0)
 
 
-def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
+def _local_background(
+    amplitudes: NDArray[np.float64],
+    index: int,
+    start_index: int,
+    separation: int,
+    fallback: float,
+) -> float:
+    """Estimate the nearby spectral floor without including the peak main lobe."""
+    outer = 12 * separation
+    inner = 2 * separation
+    left = amplitudes[max(start_index, index - outer) : max(start_index, index - inner)]
+    right = amplitudes[
+        min(amplitudes.size, index + inner + 1) : min(amplitudes.size, index + outer + 1)
+    ]
+    left = left[np.isfinite(left) & (left > 0.0)]
+    right = right[np.isfinite(right) & (right > 0.0)]
+    estimates = [
+        float(np.median(sideband))
+        for sideband in (left, right)
+        if sideband.size >= 3
+    ]
+    if not estimates:
+        return fallback
+    # The higher sideband follows a sloped colored-noise floor instead of
+    # treating its quieter side as the baseline for a false narrow peak.
+    return max(*estimates, np.finfo(np.float64).eps * 32.0)
+
+
+def analyze_fft(
+    signal: NDArray[np.float64],
+    max_peaks: int = 5,
+    cancelled: Callable[[], bool] | None = None,
+) -> FFTResult:
     """Analyze a spatial linecut and return robust, heuristic prominent peaks."""
     values = np.asarray(signal, dtype=np.float64)
     if values.ndim != 1:
@@ -187,10 +223,19 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
         raise AnalysisError("linecut 中存在 NaN 或无穷值。")
     if max_peaks < 1:
         raise AnalysisError("频点数量必须至少为 1。")
+    _check_cancelled(cancelled)
 
     input_scale = float(np.max(np.abs(values)))
     normalized = values if input_scale == 0.0 else values / input_scale
     detrended = _linear_detrend(normalized)
+    lag_denominator = float(np.dot(detrended[:-1], detrended[:-1]))
+    lag_one = (
+        0.0
+        if lag_denominator <= 0.0
+        else float(np.dot(detrended[1:], detrended[:-1]) / lag_denominator)
+    )
+    lag_one = float(np.clip(lag_one, -0.9, 0.9))
+    prewhitened = detrended[1:] - lag_one * detrended[:-1]
     warning = "样本少于 32 个像素，频率判断可信度较低。" if values.size < 32 else None
     nfft = _next_power_of_two(4 * values.size)
     window = np.hanning(values.size)
@@ -199,6 +244,7 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
         raise AnalysisError("无法为当前 linecut 构造 FFT 窗函数。")
 
     spectrum = np.fft.rfft(detrended * window, n=nfft)
+    _check_cancelled(cancelled)
     normalized_amplitudes = np.abs(spectrum) * (2.0 / coherent_sum)
     normalized_amplitudes[0] *= 0.5
     if nfft % 2 == 0:
@@ -213,6 +259,20 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
     if nfft % 2 == 0:
         detection_amplitudes[-1] *= 2.0
 
+    prewhitened_window = np.hanning(prewhitened.size)
+    prewhitened_coherent_sum = float(np.sum(prewhitened_window))
+    prewhitened_spectrum = np.fft.rfft(
+        prewhitened * prewhitened_window,
+        n=nfft,
+    )
+    prewhitened_detection = np.abs(prewhitened_spectrum) * (
+        2.0 / prewhitened_coherent_sum
+    )
+    prewhitened_detection[0] *= 0.5
+    if nfft % 2 == 0:
+        prewhitened_detection[-1] *= 2.0
+    _check_cancelled(cancelled)
+
     numerical_floor = np.finfo(np.float64).eps * 32.0
     if float(np.max(np.abs(detrended))) <= numerical_floor:
         return FFTResult(frequencies, np.zeros_like(amplitudes), (), False, warning, float("inf"))
@@ -225,6 +285,15 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
         return FFTResult(frequencies, amplitudes, (), False, warning, float("inf"))
 
     noise_floor = max(float(np.median(positive)), numerical_floor)
+    prewhitened_positive = prewhitened_detection[start_index:]
+    prewhitened_positive = prewhitened_positive[
+        prewhitened_positive > numerical_floor
+    ]
+    prewhitened_noise_floor = (
+        noise_floor
+        if prewhitened_positive.size == 0
+        else max(float(np.median(prewhitened_positive)), numerical_floor)
+    )
     threshold_db = 10.0
     separation = max(1, int(np.ceil(2.0 * nfft / values.size)))
     total_power = float(np.sum(valid_amplitudes**2))
@@ -235,8 +304,22 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
         max(0.08, 2.0 * np.log(independent_bins / 0.01) / values.size),
     )
 
-    ranked: list[tuple[float, int, SpectralPeak]] = []
-    for index in candidates:
+    # The confirmed layer retains the conservative historical gates. The
+    # candidate layer is calibrated for narrow peaks that are visually clear
+    # in the log spectrum but explain too little variance to prove periodicity.
+    candidate_snr_threshold_db = max(
+        10.0,
+        10.0
+        * np.log10(
+            np.log(max(2, independent_bins) / 3.0e-5) / np.log(2.0)
+        ),
+    )
+    candidate_leakage_floor = max(1.0e-8, 0.1 / values.size)
+    strict_shortlist: list[tuple[float, int, SpectralPeak, float]] = []
+    visible_ranked: list[tuple[float, int, SpectralPeak]] = []
+    for candidate_position, index in enumerate(candidates):
+        if candidate_position % 64 == 0:
+            _check_cancelled(cancelled)
         detection_amplitude = float(detection_amplitudes[index])
         reported_amplitude = float(amplitudes[index])
         snr_db = 20.0 * np.log10(max(detection_amplitude, numerical_floor) / noise_floor)
@@ -267,44 +350,146 @@ def analyze_fft(signal: NDArray[np.float64], max_peaks: int = 5) -> FFTResult:
         prominence_db = 20.0 * np.log10(
             max(detection_amplitude, numerical_floor) / prominence_base
         )
-        if (
-            snr_db < threshold_db
-            or prominence_db < 6.0
-            or local_power_share < 0.04
-        ):
-            continue
-
         frequency = float(frequencies[index])
-        explained_variance = _sinusoid_explained_variance(detrended, frequency)
-        candidate_variance_threshold = (
-            max(0.5, explained_variance_threshold)
-            if near_lower_boundary
-            else explained_variance_threshold
+        cycles_in_line = frequency * values.size
+        local_floor = _local_background(
+            detection_amplitudes,
+            index,
+            start_index,
+            separation,
+            noise_floor,
         )
-        if explained_variance < candidate_variance_threshold:
-            continue
-
+        local_snr_db = 20.0 * np.log10(
+            max(detection_amplitude, numerical_floor) / local_floor
+        )
+        prewhitened_amplitude = float(prewhitened_detection[index])
+        prewhitened_floor = _local_background(
+            prewhitened_detection,
+            index,
+            start_index,
+            separation,
+            prewhitened_noise_floor,
+        )
+        prewhitened_local_snr_db = 20.0 * np.log10(
+            max(prewhitened_amplitude, numerical_floor) / prewhitened_floor
+        )
+        robust_local_snr_db = min(local_snr_db, prewhitened_local_snr_db)
+        if near_lower_boundary:
+            strict_variance_threshold = max(0.8, explained_variance_threshold)
+        elif cycles_in_line < 8.0:
+            strict_variance_threshold = max(0.5, explained_variance_threshold)
+        else:
+            strict_variance_threshold = explained_variance_threshold
         peak = SpectralPeak(
             frequency=frequency,
             period=1.0 / frequency,
             amplitude=reported_amplitude,
             snr_db=float(snr_db),
             band_power_share=local_power_share,
-            explained_variance=explained_variance,
+            explained_variance=0.0,
+            prominence_db=float(prominence_db),
+            local_snr_db=float(local_snr_db),
         )
-        ranked.append((detection_amplitude, index, peak))
+        strict_local_threshold = candidate_snr_threshold_db + (
+            3.0 if near_lower_boundary else 0.0
+        )
+        passes_cheap_strict_gates = (
+            snr_db >= threshold_db
+            and (values.size < 64 or robust_local_snr_db >= strict_local_threshold)
+            and prominence_db >= 6.0
+            and local_power_share >= 0.04
+        )
+        if passes_cheap_strict_gates:
+            strict_shortlist.append(
+                (detection_amplitude, index, peak, strict_variance_threshold)
+            )
 
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    selected: list[tuple[int, SpectralPeak]] = []
-    for _, index, peak in ranked:
-        if any(abs(index - chosen_index) < separation for chosen_index, _ in selected):
+        boundary_penalty = 3.0 if near_lower_boundary else 0.0
+        is_visible_candidate = (
+            values.size >= 64
+            and cycles_in_line >= 8.0
+            and robust_local_snr_db >= candidate_snr_threshold_db + boundary_penalty
+            and prominence_db >= 8.0
+            and local_power_share >= candidate_leakage_floor
+        )
+        if is_visible_candidate:
+            visibility_score = (
+                min(max(snr_db, 0.0), 20.0)
+                + 2.0 * min(robust_local_snr_db, 35.0)
+                + min(prominence_db, 30.0)
+            )
+            visible_ranked.append((float(visibility_score), index, peak))
+
+    # Regress only a bounded, main-lobe-deduplicated shortlist. This keeps the
+    # worst case linearithmic in N instead of regressing every noise maximum.
+    strict_shortlist.sort(key=lambda item: (-item[0], item[1]))
+    regression_shortlist: list[tuple[int, SpectralPeak, float]] = []
+    for _, index, peak, variance_threshold in strict_shortlist:
+        if any(
+            abs(index - chosen_index) < separation
+            for chosen_index, _, _ in regression_shortlist
+        ):
             continue
-        selected.append((index, peak))
-        if len(selected) >= max_peaks:
+        regression_shortlist.append((index, peak, variance_threshold))
+        if len(regression_shortlist) >= MAX_REGRESSION_CANDIDATES:
             break
 
-    peaks = tuple(peak for _, peak in selected)
-    return FFTResult(frequencies, amplitudes, peaks, bool(peaks), warning, threshold_db)
+    confirmed_ranked: list[tuple[float, int, SpectralPeak]] = []
+    for index, peak, variance_threshold in regression_shortlist:
+        _check_cancelled(cancelled)
+        explained_variance = _sinusoid_explained_variance(
+            prewhitened,
+            peak.frequency,
+        )
+        if explained_variance < variance_threshold:
+            continue
+        confirmed_peak = SpectralPeak(
+            frequency=peak.frequency,
+            period=peak.period,
+            amplitude=peak.amplitude,
+            snr_db=peak.snr_db,
+            band_power_share=peak.band_power_share,
+            explained_variance=explained_variance,
+            prominence_db=peak.prominence_db,
+            local_snr_db=peak.local_snr_db,
+        )
+        confirmed_ranked.append((peak.amplitude, index, confirmed_peak))
+
+    confirmed_ranked.sort(key=lambda item: (-item[0], item[1]))
+    visible_ranked.sort(key=lambda item: (-item[0], item[1]))
+    selected_confirmed: list[tuple[int, SpectralPeak]] = []
+    for _, index, peak in confirmed_ranked:
+        if any(
+            abs(index - chosen_index) < separation
+            for chosen_index, _ in selected_confirmed
+        ):
+            continue
+        selected_confirmed.append((index, peak))
+        if len(selected_confirmed) >= max_peaks:
+            break
+
+    selected_candidates: list[tuple[int, SpectralPeak]] = []
+    remaining = max_peaks - len(selected_confirmed)
+    if remaining > 0:
+        for _, index, peak in visible_ranked:
+            chosen = (*selected_confirmed, *selected_candidates)
+            if any(abs(index - chosen_index) < 3 * separation for chosen_index, _ in chosen):
+                continue
+            selected_candidates.append((index, peak))
+            if len(selected_candidates) >= remaining:
+                break
+
+    peaks = tuple(peak for _, peak in selected_confirmed)
+    visible_candidates = tuple(peak for _, peak in selected_candidates)
+    return FFTResult(
+        frequencies,
+        amplitudes,
+        peaks,
+        bool(peaks),
+        warning,
+        threshold_db,
+        visible_candidates,
+    )
 
 
 def extract_roi(
